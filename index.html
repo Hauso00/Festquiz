@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Festquiz</title>
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<style>
+  body { padding: 16px; }
+  main { max-width: 520px; margin: 0 auto; }
+  .logo { font-size: 2.2em; font-weight: 900; text-align: center; margin: 24px 0; letter-spacing: -1px; }
+  .logo span { color: var(--accent); }
+  .top { display: flex; justify-content: space-between; font-weight: 700; margin-bottom: 10px; opacity: .85; }
+  .qtext { font-size: 1.3em; font-weight: 800; margin: 12px 0 16px; }
+  .opts { display: grid; gap: 10px; }
+  .orderlist { list-style: none; padding: 0; margin: 0 0 14px; }
+  .orderlist li { display: flex; align-items: center; gap: 8px; background: #fff; color: var(--ink); border-radius: 12px; padding: 10px 10px 10px 14px; margin-bottom: 8px; font-weight: 600; transition: transform .15s; }
+  .orderlist li .n { color: var(--muted); width: 1.4em; }
+  .orderlist li .t { flex: 1; }
+  .orderlist li button { padding: .5em .8em; background: var(--light); }
+  .yearbig { font-size: 4em; font-weight: 900; text-align: center; font-variant-numeric: tabular-nums; color: var(--accent); }
+  input[type=range] { padding: 0; height: 40px; accent-color: var(--accent); background: transparent; border: 0; }
+  .big { width: 100%; font-size: 1.2em; padding: 1em; }
+  .result { text-align: center; padding: 28px 20px; border-radius: var(--radius); }
+  .result.good { background: var(--good); color: #06331b; }
+  .result.bad { background: var(--bad); color: #fff; }
+  .result.mid { background: var(--accent); color: var(--ink); }
+  .result .pts { font-size: 3em; font-weight: 900; }
+  .wait { text-align: center; padding: 50px 10px; font-size: 1.2em; font-weight: 700; }
+  .pulse { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .5; } }
+  .qimg { max-height: 30vh; margin-bottom: 12px; }
+  #net { position: fixed; top: 0; left: 0; right: 0; text-align: center; background: var(--bad); color: #fff; font-weight: 700; padding: 6px; font-size: .9em; z-index: 1000; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<div id="net" class="hidden"></div>
+<script src="vendor/peerjs.min.js"></script>
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="common.js"></script>
+<script>
+const app = $('#app');
+const params = new URLSearchParams(location.search);
+let me = null;
+try { me = JSON.parse(localStorage.getItem('festquiz-player') || 'null'); } catch {}
+let last = null;       // siste tilstand fra storskjermen
+let renderedKey = '';  // hindrer at svarskjermen tegnes på nytt mens man svarer
+const media = new Map(); // media-id -> blob-URL (bilder sendt fra storskjermen)
+let peer = null, conn = null, retryTimer = null, failures = 0;
+
+function save() { try { localStorage.setItem('festquiz-player', JSON.stringify(me)); } catch {} }
+const netBanner = (text) => { const n = $('#net'); n.textContent = text || ''; n.classList.toggle('hidden', !text); };
+
+function getPeer() {
+  return new Promise((resolve, reject) => {
+    if (peer && !peer.destroyed && peer.open) return resolve(peer);
+    if (peer && !peer.destroyed && peer.disconnected) { peer.reconnect(); }
+    else if (!peer || peer.destroyed) {
+      peer = new Peer({ debug: 1, ...peerOptions() });
+      peer.on('error', (err) => { console.warn('peer', err.type); pendingReject?.(err); });
+      peer.on('disconnected', () => {});
+    }
+    const t = setTimeout(() => reject(new Error('Får ikke kontakt. Sjekk at du har nett.')), 12000);
+    peer.once('open', () => { clearTimeout(t); resolve(peer); });
+  });
+}
+
+let pendingReject = null;
+// Kobler til storskjermen og melder seg på. Gir {playerId, code} eller feil.
+async function join(code, payload) {
+  if (!/^[A-Z]{4}$/.test(code)) throw new Error('Koden er fire bokstaver');
+  const p = await getPeer();
+  if (conn) { conn.removeAllListeners(); conn.close(); conn = null; }
+  return new Promise((resolve, reject) => {
+    const c = p.connect(PEER_PREFIX + code, { reliable: true });
+    conn = c;
+    let done = false;
+    const finish = (fn, v) => { if (done) return; done = true; clearTimeout(t); pendingReject = null; fn(v); };
+    const t = setTimeout(() => finish(reject, new Error('Fikk ikke kontakt med quizen. Prøv igjen.')), 15000);
+    pendingReject = (err) => {
+      if (err.type === 'peer-unavailable') finish(reject, Object.assign(new Error('Fant ingen quiz med den koden'), { code: 'gone' }));
+      else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type)) finish(reject, new Error('Får ikke kontakt. Sjekk at du har nett.'));
+    };
+    c.on('open', () => c.send({ t: 'join', ...payload }));
+    c.on('data', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.t === 'joined') { failures = 0; netBanner(''); finish(resolve, msg); }
+      else if (msg.t === 'error') finish(reject, Object.assign(new Error(msg.msg === 'gone' ? 'Du er ikke lenger med i quizen' : msg.msg), { code: msg.msg === 'gone' ? 'gone' : 'error' }));
+      else if (msg.t === 'img') media.set(msg.id, URL.createObjectURL(new Blob([msg.buf], { type: msg.type })));
+      else if (msg.t === 'state') render(msg.state);
+      else if (msg.t === 'kicked') { me = { name: me?.name }; save(); conn = null; c.close(); joinScreen('Du ble fjernet fra quizen.'); }
+    });
+    const lost = () => { if (conn !== c) return; finish(reject, new Error('Mistet kontakten')); conn = null; if (me?.playerId) scheduleReconnect(); };
+    c.on('close', lost);
+    c.on('error', lost);
+  });
+}
+
+function sendMsg(msg) {
+  if (conn && conn.open) conn.send(msg);
+  else { netBanner('Ikke tilkoblet. Kobler til igjen…'); scheduleReconnect(0); }
+}
+
+// Telefonen gikk i dvale eller mistet Wi-Fi: prøv å koble til igjen automatisk.
+function scheduleReconnect(delay = 2000) {
+  if (retryTimer || !me?.playerId) return;
+  netBanner('Kobler til igjen…');
+  retryTimer = setTimeout(async () => {
+    retryTimer = null;
+    if (conn && conn.open) { netBanner(''); return; }
+    try { await join(me.code, { playerId: me.playerId }); }
+    catch (e) {
+      failures++;
+      if ((e.code === 'gone' && failures > 8) || failures > 40) { me = { name: me.name }; save(); netBanner(''); joinScreen('Fant ikke quizen lenger. Skriv inn koden på nytt.'); return; }
+      scheduleReconnect(Math.min(5000, 1500 + failures * 300));
+    }
+  }, delay);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && me?.playerId && !(conn && conn.open)) scheduleReconnect(0); });
+
+function joinScreen(err) {
+  renderedKey = 'join';
+  const code = h('input', { placeholder: 'ABCD', maxLength: 4, autocapitalize: 'characters', autocomplete: 'off', value: params.get('c') || me?.code || '', style: { textTransform: 'uppercase', textAlign: 'center', fontSize: '1.6em', letterSpacing: '6px', fontWeight: 800 } });
+  const name = h('input', { placeholder: 'Ditt navn', maxLength: 20, autocomplete: 'nickname', value: me?.name || '' });
+  const msg = h('div', { class: 'error' }, err || '');
+  const go = h('button', { class: 'big', type: 'submit' }, 'Bli med!');
+  const form = h('form', { class: 'card', onsubmit: (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    msg.textContent = '';
+    go.textContent = 'Kobler til…';
+    join(code.value.trim().toUpperCase(), { name: name.value.trim() }).then((res) => {
+      me = { code: res.code, playerId: res.playerId, name: name.value.trim() };
+      save();
+      history.replaceState(null, '', location.pathname);
+    }).catch((e) => { msg.textContent = e.message; go.disabled = false; go.textContent = 'Bli med!'; });
+  } },
+    h('label', {}, 'Kode'), code,
+    h('label', {}, 'Navn'), name,
+    h('div', { style: { height: '14px' } }), go, msg);
+  show(app, h('div', { class: 'logo' }, 'Fest', h('span', {}, 'quiz')), form,
+    h('p', { class: 'center', style: { marginTop: '40px', fontSize: '.9em', opacity: .7 } }, 'Er du quizmaster? ', h('a', { href: 'admin.html', style: { color: 'var(--accent)' } }, 'Lag og start quiz her')));
+  (code.value ? name : code).focus();
+}
+
+function header(s) {
+  const q = s.question;
+  return h('div', { class: 'top' },
+    h('span', {}, s.name),
+    q ? h('span', {}, `Spørsmål ${q.index + 1}/${q.total}`) : h('span', {}, ''),
+    h('span', {}, `${s.score} p`));
+}
+
+function sendAnswer(answer) {
+  sendMsg({ t: 'answer', answer });
+  if (navigator.vibrate) navigator.vibrate(30);
+}
+
+function questionScreen(s) {
+  const q = s.question;
+  const timer = h('div', { class: 'timer' }, h('div'));
+  const parts = [header(s), timer, h('div', { class: 'qtext' }, q.text)];
+  if (q.image && media.get(q.image)) parts.push(h('img', { class: 'qimg', src: media.get(q.image), alt: '' }));
+
+  if (q.type === 'mc') {
+    parts.push(h('div', { class: 'opts' }, q.options.map((o, i) => !o ? null :
+      h('button', { class: `optbtn opt${i}`, onclick: () => sendAnswer(i) }, h('span', { class: 'letter' }, LETTERS[i]), o))));
+  }
+
+  if (q.type === 'order') {
+    let order = q.items.slice();
+    const list = h('ol', { class: 'orderlist' });
+    const draw = () => show(list, ...order.map((it, i) => h('li', {},
+      h('span', { class: 'n' }, i + 1 + '.'), h('span', { class: 't' }, it.text),
+      h('button', { disabled: i === 0, 'aria-label': 'Flytt opp', onclick: () => { [order[i - 1], order[i]] = [order[i], order[i - 1]]; draw(); } }, '▲'),
+      h('button', { disabled: i === order.length - 1, 'aria-label': 'Flytt ned', onclick: () => { [order[i + 1], order[i]] = [order[i], order[i + 1]]; draw(); } }, '▼'))));
+    draw();
+    parts.push(h('p', { class: 'muted', style: { color: '#cfc6ef', marginTop: 0 } }, 'Øverst = først'), list,
+      h('button', { class: 'big', onclick: () => sendAnswer(order.map((it) => it.id)) }, 'Send inn rekkefølgen'));
+  }
+
+  if (q.type === 'year') {
+    let year = Math.round((q.min + q.max) / 2);
+    const big = h('div', { class: 'yearbig' }, year);
+    const slider = h('input', { type: 'range', min: q.min, max: q.max, value: year, step: 1 });
+    const set = (y) => { year = Math.min(q.max, Math.max(q.min, y)); big.textContent = year; slider.value = year; };
+    slider.addEventListener('input', () => set(Number(slider.value)));
+    parts.push(big, slider,
+      h('div', { class: 'row', style: { justifyContent: 'center', margin: '10px 0 16px' } },
+        h('button', { class: 'ghost', onclick: () => set(year - 10) }, '−10'),
+        h('button', { class: 'ghost', onclick: () => set(year - 1) }, '−1'),
+        h('button', { class: 'ghost', onclick: () => set(year + 1) }, '+1'),
+        h('button', { class: 'ghost', onclick: () => set(year + 10) }, '+10')),
+      h('button', { class: 'big', onclick: () => sendAnswer(year) }, 'Send inn årstall'));
+  }
+
+  let mapEl = null;
+  if (q.type === 'map') {
+    mapEl = h('div', { class: 'map', style: { height: '55vh' } });
+    const btn = h('button', { class: 'big', disabled: true, style: { marginTop: '12px' } }, 'Trykk på kartet for å plassere nålen');
+    parts.push(mapEl, btn);
+    requestAnimationFrame(() => {
+      const map = makeMap(mapEl);
+      let marker = null, pos = null;
+      map.on('click', (e) => {
+        pos = e.latlng.wrap();
+        marker ? marker.setLatLng(e.latlng) : (marker = L.marker(e.latlng, { icon: dot('#e94b5f') }).addTo(map));
+        btn.disabled = false; btn.textContent = 'Send inn plasseringen';
+      });
+      btn.onclick = () => pos && sendAnswer({ lat: pos.lat, lng: pos.lng });
+    });
+  }
+
+  show(app, ...parts);
+  startTimerBar(timer, s.remainingMs, q.timeLimit * 1000);
+}
+
+function render(s) {
+  last = s;
+  const key = [s.state, s.question?.index, s.answered].join('|');
+  if (key === renderedKey && s.state !== 'reveal' && s.state !== 'lobby') return;
+  renderedKey = key;
+
+  if (s.state === 'lobby') {
+    show(app, header(s), h('div', { class: 'wait' },
+      h('div', { style: { fontSize: '3em' } }, '🎉'), `Du er med, ${s.name}!`,
+      h('p', { class: 'pulse', style: { fontWeight: 400 } }, 'Venter på at quizen starter…')));
+  } else if (s.state === 'question' && !s.answered) {
+    questionScreen(s);
+  } else if (s.state === 'question') {
+    show(app, header(s), h('div', { class: 'wait' },
+      h('div', { style: { fontSize: '3em' } }, '✅'), 'Svar sendt!',
+      h('p', { class: 'pulse', style: { fontWeight: 400 } }, 'Venter på de andre…')));
+  } else if (s.state === 'reveal') {
+    const r = s.result;
+    const cls = !r.answered ? 'bad' : r.correct ? 'good' : r.points > 0 ? 'mid' : 'bad';
+    const title = !r.answered ? 'For sent!' : r.correct ? 'Riktig!' : r.points > 0 ? 'Nesten!' : 'Feil';
+    show(app, header(s),
+      h('div', { class: `result ${cls}` },
+        h('h2', {}, title),
+        h('div', { class: 'pts' }, `+${r.points}`),
+        r.detail ? h('div', {}, r.detail) : null,
+        h('p', {}, h('b', {}, 'Svar: '), r.correctText)),
+      h('p', { class: 'center', style: { fontSize: '1.2em' } }, `Du er på ${s.rank}. plass av ${s.of}`));
+  } else if (s.state === 'end') {
+    const medal = ['🥇', '🥈', '🥉'][s.rank - 1] || '🎈';
+    show(app, h('div', { class: 'wait' },
+      h('div', { style: { fontSize: '4em' } }, medal),
+      h('h2', {}, `${s.rank}. plass!`),
+      h('p', {}, `${s.score} poeng`),
+      h('button', { class: 'ghost', onclick: () => { me = { name: me?.name }; save(); joinScreen(); } }, 'Bli med i en ny quiz')));
+  }
+}
+
+
+const urlCode = (params.get('c') || '').toUpperCase();
+if (me?.playerId && (!urlCode || urlCode === me.code)) {
+  show(app, h('div', { class: 'wait pulse' }, 'Kobler til quizen…'));
+  join(me.code, { playerId: me.playerId }).catch((e) => {
+    if (e.code === 'gone') { me = { name: me.name }; save(); joinScreen(); }
+    else { joinScreen(); scheduleReconnect(); }
+  });
+} else {
+  joinScreen();
+}
+</script>
+</body>
+</html>

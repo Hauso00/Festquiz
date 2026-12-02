@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Festquiz – admin</title>
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<style>
+  body { padding: 20px; }
+  .layout { display: grid; grid-template-columns: 260px 1fr; gap: 24px; max-width: 1200px; margin: 0 auto; align-items: start; }
+  @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
+  .logo { font-size: 1.8em; font-weight: 900; margin-bottom: 16px; }
+  .logo span { color: var(--accent); }
+  .qlist { list-style: none; padding: 0; margin: 0 0 12px; }
+  .qlist li { padding: 10px 12px; border-radius: 10px; cursor: pointer; font-weight: 600; background: rgba(255,255,255,.06); margin-bottom: 6px; }
+  .qlist li.active { background: var(--accent); color: var(--ink); }
+  .qlist li small { display: block; font-weight: 400; opacity: .7; }
+  .toolbar { position: sticky; top: 0; z-index: 10; background: var(--bg); padding: 10px 0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .toolbar input { font-size: 1.3em; font-weight: 800; flex: 1; min-width: 200px; }
+  .qcard { margin-bottom: 16px; }
+  .qcard .head { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
+  .qcard .num { font-weight: 900; font-size: 1.3em; color: var(--c1); width: 2em; }
+  .qcard .head select { width: auto; }
+  .qcard .head button { padding: .45em .7em; background: var(--light); }
+  .qcard .head button.danger { background: var(--bad); color: #fff; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 600px) { .grid2, .grid4 { grid-template-columns: 1fr 1fr; } }
+  .mediabox { border: 2px dashed #d9d3f0; border-radius: 12px; padding: 10px; min-height: 64px; display: flex; flex-direction: column; gap: 8px; justify-content: center; }
+  .mediabox img { max-height: 120px; max-width: 100%; border-radius: 8px; align-self: flex-start; }
+  .mediabox audio { width: 100%; }
+  .mediabox .row button { padding: .4em .8em; font-size: .9em; }
+  .opt { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .opt input[type=radio] { width: 22px; height: 22px; flex: none; accent-color: var(--good); }
+  .opt .letter { color: #fff; border-radius: 8px; width: 2em; height: 2em; display: grid; place-items: center; font-weight: 800; flex: none; }
+  .map { height: 280px; }
+  .hint { font-size: .85em; color: var(--muted); margin: .3em 0 0; }
+  .saved { opacity: .7; font-size: .9em; }
+  .empty { padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside>
+    <div class="logo">Fest<span>quiz</span></div>
+    <ul class="qlist" id="list"></ul>
+    <button class="ghost" id="newQuiz" style="width:100%">+ Ny quiz</button>
+    <button class="ghost" id="importQuiz" style="width:100%;margin-top:8px">⬆ Importer quiz-fil</button>
+    <input type="file" id="importFile" accept=".json,.festquiz,application/json" class="hidden">
+    <p class="muted" style="color:#b9afe0;font-size:.85em;margin-top:20px">Quizene, bildene og musikken lagres bare i denne nettleseren. Bruk «Eksporter» for å ta sikkerhetskopi eller flytte en quiz til en annen PC.</p>
+    <p class="muted" style="color:#b9afe0;font-size:.85em">Vennene dine trenger ikke denne siden. De skanner QR-koden når du starter quizen.</p>
+  </aside>
+  <section id="editor"></section>
+</div>
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="common.js"></script>
+<script src="example-quiz.js"></script>
+<script>
+const TYPE_NAMES = { mc: 'Flervalg (f.eks. gjett artist/låt)', order: 'Rett rekkefølge', year: 'Gjett årstall', map: 'Plasser på kart' };
+let quizzes = [], quiz = null, dirty = false;
+
+async function loadList() {
+  quizzes = (await Store.list()).map((q) => ({ id: q.id, title: q.title, count: q.questions.length, updated: q.updated || 0 }))
+    .sort((a, b) => b.updated - a.updated);
+  show($('#list'), ...quizzes.map((q) => h('li', { class: quiz?.id === q.id ? 'active' : '', onclick: () => openQuiz(q.id) },
+    q.title, h('small', {}, `${q.count} spørsmål`))));
+}
+
+async function openQuiz(id) {
+  if (dirty && !confirm('Du har endringer som ikke er lagret. Forkaste dem?')) return;
+  quiz = await Store.get(id);
+  if (!quiz) { quiz = null; renderEditor(); return; }
+  dirty = false;
+  location.hash = id;
+  loadList();
+  renderEditor();
+}
+
+function markDirty() {
+  dirty = true;
+  const s = $('#savedState');
+  if (s) s.textContent = 'Ikke lagret';
+}
+
+async function saveQuiz() {
+  quiz.updated = Date.now();
+  await Store.put(quiz);
+  dirty = false;
+  $('#savedState').textContent = 'Lagret ✓';
+  loadList();
+}
+
+function newQuestion(type) {
+  const base = { id: Math.random().toString(16).slice(2, 10), type, text: '', image: null, audio: null, audioStart: 0, timeLimit: type === 'mc' ? 20 : 30 };
+  if (type === 'mc') Object.assign(base, { options: ['', '', '', ''], correct: 0 });
+  if (type === 'order') Object.assign(base, { items: [] });
+  if (type === 'year') Object.assign(base, { answer: 2000, min: 1950, max: new Date().getFullYear(), tolerance: 10 });
+  if (type === 'map') Object.assign(base, { lat: 59.91, lng: 10.75, label: '', radiusKm: 1000 });
+  return base;
+}
+
+// Felt som skriver rett inn i spørsmålsobjektet.
+function field(obj, key, attrs = {}, isNum = false) {
+  return h('input', { value: obj[key] ?? '', ...attrs, oninput: (e) => { obj[key] = isNum ? Number(e.target.value) : e.target.value; markDirty(); } });
+}
+
+function uploadBox(q, kind) {
+  const box = h('div', { class: 'mediabox' });
+  const input = h('input', { type: 'file', accept: kind + '/*', class: 'hidden', onchange: async () => {
+    const file = input.files[0];
+    if (!file) return;
+    input.value = '';
+    if (!file.type.startsWith(kind + '/')) { alert(kind === 'image' ? 'Velg en bildefil' : 'Velg en lydfil (f.eks. mp3)'); return; }
+    if (kind === 'audio' && file.size > 40e6) { alert('Lydfilen er over 40 MB. Klipp den kortere først.'); return; }
+    show(box, h('span', { class: 'muted' }, 'Lagrer…'));
+    try {
+      const blob = kind === 'image' ? await shrinkImage(file) : file;
+      q[kind] = await Store.putMedia(blob);
+      markDirty();
+    } catch (e) { alert('Kunne ikke lagre filen: ' + e.message); }
+    draw();
+  } });
+  async function draw() {
+    const has = q[kind];
+    const url = await mediaUrl(has);
+    show(box, 
+      has ? (kind === 'image' ? h('img', { src: url }) : h('audio', { src: url, controls: true })) : h('span', { class: 'muted' }, kind === 'image' ? 'Ingen bilde' : 'Ingen musikk'),
+      h('div', { class: 'row' },
+        h('button', { class: 'ghost', style: { background: 'var(--light)', color: 'var(--ink)' }, onclick: () => input.click() }, has ? 'Bytt' : (kind === 'image' ? '🖼 Last opp bilde' : '🎵 Last opp musikk')),
+        has ? h('button', { class: 'ghost', style: { background: 'var(--light)', color: 'var(--ink)' }, onclick: () => { q[kind] = null; markDirty(); draw(); } }, 'Fjern') : null,
+        kind === 'audio' && has ? h('span', { class: 'row', style: { gap: '6px' } }, 'Start ved', field(q, 'audioStart', { type: 'number', min: 0, style: { width: '80px' } }, true), 'sek') : null),
+      input);
+  }
+  draw();
+  return box;
+}
+
+function typeFields(q) {
+  if (q.type === 'mc') {
+    return h('div', {}, h('label', {}, 'Svaralternativer (huk av det riktige)'),
+      q.options.map((o, i) => h('div', { class: 'opt' },
+        h('span', { class: `letter opt${i}` }, LETTERS[i]),
+        h('input', { type: 'radio', name: 'c' + q.id, checked: q.correct === i, onchange: () => { q.correct = i; markDirty(); } }),
+        h('input', { value: o, placeholder: `Alternativ ${LETTERS[i]}`, oninput: (e) => { q.options[i] = e.target.value; markDirty(); } }))),
+      h('p', { class: 'hint' }, 'Tom rute nummer 3 og 4? Da får spillerne bare to alternativer.'));
+  }
+  if (q.type === 'order') {
+    return h('div', {}, h('label', {}, 'Ting som skal sorteres, én per linje, i RIKTIG rekkefølge'),
+      h('textarea', { rows: 5, value: q.items.join('\n'), placeholder: 'Første\nAndre\nTredje\nFjerde',
+        oninput: (e) => { q.items = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean); markDirty(); } }),
+      h('p', { class: 'hint' }, 'Spillerne får dem i tilfeldig rekkefølge. Poeng for hver som havner på riktig plass.'));
+  }
+  if (q.type === 'year') {
+    return h('div', { class: 'grid4' },
+      h('div', {}, h('label', {}, 'Riktig år'), field(q, 'answer', { type: 'number' }, true)),
+      h('div', {}, h('label', {}, 'Fra år'), field(q, 'min', { type: 'number' }, true)),
+      h('div', {}, h('label', {}, 'Til år'), field(q, 'max', { type: 'number' }, true)),
+      h('div', {}, h('label', {}, '0 poeng ved (år unna)'), field(q, 'tolerance', { type: 'number', min: 1 }, true)));
+  }
+  if (q.type === 'map') {
+    const el = h('div', { class: 'map' });
+    const coords = h('span', { class: 'hint' });
+    const showCoords = () => { coords.textContent = `Valgt punkt: ${q.lat.toFixed(4)}, ${q.lng.toFixed(4)}`; };
+    showCoords();
+    requestAnimationFrame(() => {
+      const map = makeMap(el, { labels: true, center: [q.lat, q.lng], zoom: 4 });
+      const m = L.marker([q.lat, q.lng], { icon: dot('#22b07d'), draggable: true }).addTo(map);
+      const set = (ll) => { ll = ll.wrap(); q.lat = ll.lat; q.lng = ll.lng; m.setLatLng(ll); showCoords(); markDirty(); };
+      map.on('click', (e) => set(e.latlng));
+      m.on('dragend', () => set(m.getLatLng()));
+    });
+    return h('div', {}, h('label', {}, 'Klikk på kartet der det riktige svaret er'), el, coords,
+      h('div', { class: 'grid2' },
+        h('div', {}, h('label', {}, 'Navn på stedet (vises som fasit)'), field(q, 'label', { placeholder: 'F.eks. Roskilde, Danmark' })),
+        h('div', {}, h('label', {}, '0 poeng ved (km unna)'), field(q, 'radiusKm', { type: 'number', min: 1 }, true))),
+      h('p', { class: 'hint' }, 'Spillerne ser et kart uten stedsnavn. Jo nærmere, jo flere poeng.'));
+  }
+}
+
+function questionCard(q, i) {
+  const move = (d) => { const j = i + d; [quiz.questions[i], quiz.questions[j]] = [quiz.questions[j], quiz.questions[i]]; markDirty(); renderEditor(); };
+  return h('div', { class: 'card qcard' },
+    h('div', { class: 'head' },
+      h('span', { class: 'num' }, i + 1),
+      h('select', { onchange: (e) => { const nq = newQuestion(e.target.value); Object.assign(nq, { id: q.id, text: q.text, image: q.image, audio: q.audio, audioStart: q.audioStart }); quiz.questions[i] = nq; markDirty(); renderEditor(); } },
+        Object.entries(TYPE_NAMES).map(([k, v]) => h('option', { value: k, selected: q.type === k }, v))),
+      h('span', { class: 'grow' }),
+      h('button', { title: 'Flytt opp', disabled: i === 0, onclick: () => move(-1) }, '▲'),
+      h('button', { title: 'Flytt ned', disabled: i === quiz.questions.length - 1, onclick: () => move(1) }, '▼'),
+      h('button', { title: 'Kopier', onclick: () => { quiz.questions.splice(i + 1, 0, { ...structuredClone(q), id: Math.random().toString(16).slice(2, 10) }); markDirty(); renderEditor(); } }, '⧉'),
+      h('button', { title: 'Slett', class: 'danger', onclick: () => { if (confirm('Slette spørsmålet?')) { quiz.questions.splice(i, 1); markDirty(); renderEditor(); } } }, '✕')),
+    h('label', {}, 'Spørsmål'),
+    field(q, 'text', { placeholder: 'Skriv spørsmålet her' }),
+    h('div', { class: 'grid2' },
+      h('div', {}, h('label', {}, 'Bilde (vises på storskjerm og telefon)'), uploadBox(q, 'image')),
+      h('div', {}, h('label', {}, 'Musikk (spilles på storskjermen)'), uploadBox(q, 'audio'))),
+    typeFields(q),
+    h('div', { style: { maxWidth: '200px' } }, h('label', {}, 'Tid (sekunder)'), field(q, 'timeLimit', { type: 'number', min: 5, max: 300 }, true)));
+}
+
+function renderEditor() {
+  const ed = $('#editor');
+  if (!quiz) { show(ed, h('div', { class: 'card empty' }, h('h2', {}, 'Velg eller lag en quiz'), h('p', { class: 'muted' }, 'Quizene dine vises til venstre.'))); return; }
+  const scroll = window.scrollY;
+  show(ed, 
+    h('div', { class: 'toolbar' },
+      field(quiz, 'title', { placeholder: 'Navn på quizen' }),
+      h('span', { class: 'saved', id: 'savedState' }, dirty ? 'Ikke lagret' : 'Lagret ✓'),
+      h('button', { onclick: () => saveQuiz().catch((e) => alert(e.message)) }, '💾 Lagre'),
+      h('button', { class: 'ghost', onclick: () => exportQuiz().catch((e) => alert(e.message)) }, '⬇ Eksporter'),
+      h('button', { style: { background: 'var(--good)' }, onclick: async () => {
+        try { await saveQuiz(); } catch (e) { return alert(e.message); }
+        if (!quiz.questions.length) return alert('Legg til minst ett spørsmål først.');
+        window.open('host.html?quiz=' + encodeURIComponent(quiz.id), '_blank');
+      } }, '▶ Start quiz')),
+    ...quiz.questions.map(questionCard),
+    h('div', { class: 'card' },
+      h('b', {}, 'Legg til spørsmål: '),
+      h('div', { class: 'row', style: { marginTop: '10px' } }, Object.entries(TYPE_NAMES).map(([k, v]) =>
+        h('button', { onclick: () => { quiz.questions.push(newQuestion(k)); markDirty(); renderEditor(); window.scrollTo(0, document.body.scrollHeight); } }, '+ ' + v)))),
+    h('div', { class: 'center', style: { margin: '30px 0' } },
+      h('button', { class: 'danger', onclick: async () => {
+        if (!confirm(`Slette hele «${quiz.title}»?`)) return;
+        await Store.del(quiz.id); quiz = null; await cleanMedia(); dirty = false; location.hash = ''; loadList(); renderEditor();
+      } }, 'Slett quizen')));
+  window.scrollTo(0, scroll);
+}
+
+$('#newQuiz').onclick = async () => {
+  if (dirty && !confirm('Du har endringer som ikke er lagret. Forkaste dem?')) return;
+  const q = { id: rid(10), title: 'Ny quiz', questions: [], updated: Date.now() };
+  await Store.put(q);
+  dirty = false;
+  await openQuiz(q.id);
+};
+
+// Bilder krympes så de er raske å sende til mobilene.
+async function shrinkImage(file) {
+  if (file.type === 'image/gif' || file.type === 'image/svg+xml') return file;
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, 1400 / Math.max(bmp.width, bmp.height));
+  if (scale === 1 && file.size < 400e3) return file;
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  return await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.85));
+}
+
+// Sletter bilder/musikk som ingen quiz bruker lenger.
+async function cleanMedia() {
+  const used = new Set();
+  for (const q of await Store.list()) for (const x of q.questions) { if (x.image) used.add(x.image); if (x.audio) used.add(x.audio); }
+  if (quiz) for (const x of quiz.questions) { if (x.image) used.add(x.image); if (x.audio) used.add(x.audio); }
+  for (const k of await Store.mediaKeys()) if (!used.has(k)) await Store.delMedia(k);
+}
+
+const blobToB64 = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
+async function exportQuiz() {
+  if (dirty) await saveQuiz();
+  const media = {};
+  for (const x of quiz.questions) for (const id of [x.image, x.audio]) {
+    if (id && !media[id]) { const b = await Store.getMedia(id); if (b) media[id] = await blobToB64(b); }
+  }
+  const file = new Blob([JSON.stringify({ format: 'festquiz', version: 1, quiz, media })], { type: 'application/json' });
+  const a = h('a', { href: URL.createObjectURL(file), download: (quiz.title || 'quiz').replace(/[^\wæøåÆØÅ -]/g, '') + '.festquiz.json' });
+  document.body.append(a); a.click(); a.remove();
+}
+$('#importQuiz').onclick = () => $('#importFile').click();
+$('#importFile').onchange = async (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.format !== 'festquiz' || !data.quiz) throw new Error('Dette er ikke en Festquiz-fil');
+    for (const [id, url] of Object.entries(data.media || {})) await Store.putMedia(await (await fetch(url)).blob(), id);
+    const q = { ...data.quiz, id: rid(10), updated: Date.now() };
+    await Store.put(q);
+    dirty = false;
+    await openQuiz(q.id);
+  } catch (err) { alert('Kunne ikke importere: ' + err.message); }
+};
+window.addEventListener('beforeunload', (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 's' && quiz) { e.preventDefault(); saveQuiz(); } });
+
+(async () => {
+  if (!localStorage.getItem('festquiz-seeded')) {
+    if (!(await Store.list()).length) await Store.put({ ...EXAMPLE_QUIZ, updated: Date.now() });
+    localStorage.setItem('festquiz-seeded', '1');
+  }
+  await loadList();
+})().then(() => {
+  const id = location.hash.slice(1) || quizzes[0]?.id;
+  if (id) openQuiz(id); else renderEditor();
+}).catch((e) => { show($('#editor'), h('div', { class: 'card' }, h('h2', {}, 'Noe gikk galt'), h('p', {}, e.message))); });
+</script>
+</body>
+</html>
